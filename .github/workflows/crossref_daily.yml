@@ -1,0 +1,78 @@
+name: Crossref Daily Acquisition
+
+on:
+  schedule:
+    - cron: '30 18 * * *' # 00:00 IST (UTC+5:30)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  acquire:
+    runs-on: ubuntu-latest
+    env:
+      CROSSREF_PLUS_API_TOKEN: ${{ secrets.CROSSREF_PLUS_API_TOKEN }}
+      CROSSREF_MAILTO: ${{ secrets.CROSSREF_MAILTO }}
+      CROSSREF_TIMEOUT: '60'
+      CROSSREF_MAX_RETRIES: '5'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+
+      - name: Run daily acquisition
+        run: |
+          python - <<'PY'
+          import json, os
+          from datetime import date, timedelta, datetime
+          from pathlib import Path
+          from crossref_client import CrossrefClient
+
+          token = os.environ.get('CROSSREF_PLUS_API_TOKEN', '').strip()
+          if not token:
+              raise SystemExit('CROSSREF_PLUS_API_TOKEN GitHub Secret is not configured')
+
+          # Daily production window: yesterday in UTC. Adjust if your business watermark differs.
+          d = date.today() - timedelta(days=1)
+          out = Path('data') / str(d.year) / f'{d.month:02d}' / str(d)
+          out.mkdir(parents=True, exist_ok=True)
+          path = out / 'journal-article.jsonl'
+
+          client = CrossrefClient(token=token, mailto=os.environ.get('CROSSREF_MAILTO',''), rows=1000)
+          total_written = 0
+          pages = 0
+          with path.open('w', encoding='utf-8') as fh:
+              for page, items, total, cursor in client.iter_works(d, d, 'journal-article'):
+                  pages = page
+                  for item in items:
+                      fh.write(json.dumps(item, ensure_ascii=False) + '\n')
+                      total_written += 1
+
+          manifest_path = Path('data/manifest.json')
+          manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else []
+          manifest.insert(0, {
+              'run_id': datetime.utcnow().strftime('%Y%m%dT%H%M%SZ'),
+              'started_at_utc': datetime.utcnow().isoformat() + 'Z',
+              'start_date': str(d), 'end_date': str(d),
+              'type': 'journal-article', 'records': total_written,
+              'pages': pages, 'file': str(path).replace('\\','/'), 'status': 'COMPLETED'
+          })
+          manifest_path.write_text(json.dumps(manifest[:500], indent=2))
+          print(f'Acquired {total_written} records in {pages} pages for {d}')
+          PY
+
+      - name: Commit acquired data
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/
+          git diff --cached --quiet || git commit -m "data: daily Crossref acquisition"
+          git push
